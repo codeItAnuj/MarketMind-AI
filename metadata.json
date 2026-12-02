@@ -1,0 +1,6 @@
+{
+  "name": "MarketMind AI",
+  "description": "Autonomous Multi-Agent Financial Market Simulation & Strategy Evolution Platform with Q-Learning, Deep Q-Networks, Genetic Algorithms, and Multi-Agent Game Theory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
