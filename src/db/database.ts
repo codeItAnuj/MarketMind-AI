@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import fs from 'fs';
 import path from 'path';
 import {
   AgentState,
@@ -35,11 +36,35 @@ export class DatabaseManager {
 
   constructor(dbPath?: string) {
     const resolvedPath = dbPath || process.env.DATABASE_URL || path.resolve(process.cwd(), 'marketmind.db');
-    this.db = new Database(resolvedPath);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('foreign_keys = ON');
+    this.db = this.openWithRecovery(resolvedPath);
     this.initializeSchema();
     this.seedDefaultUser();
+  }
+
+  private openWithRecovery(resolvedPath: string): Database.Database {
+    const tryOpen = () => {
+      const conn = new Database(resolvedPath);
+      conn.pragma('journal_mode = DELETE');
+      conn.pragma('foreign_keys = ON');
+      conn.pragma('quick_check');
+      return conn;
+    };
+
+    try {
+      return tryOpen();
+    } catch {
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        const target = `${resolvedPath}${suffix}`;
+        if (fs.existsSync(target)) {
+          try {
+            fs.unlinkSync(target);
+          } catch {
+            // ignore unlink errors
+          }
+        }
+      }
+      return tryOpen();
+    }
   }
 
   private initializeSchema(): void {

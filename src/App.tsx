@@ -26,6 +26,7 @@ import {
   VirtualExchangeView,
 } from './components/ExchangeAndLabsViews';
 import { MarketViews } from './components/MarketViews';
+import { LocalBrowserSimulationRuntime } from './engine/localClientEngine';
 import {
   AgentDecisionLog,
   AgentState,
@@ -110,6 +111,8 @@ export default function App() {
     );
   });
   const wsRef = useRef<WebSocket | null>(null);
+  const localEngineRef = useRef<LocalBrowserSimulationRuntime | null>(null);
+  const useLocalEngineRef = useRef<boolean>(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -122,40 +125,70 @@ export default function App() {
     }
   }, [isDarkMode]);
 
-  const fetchInitialState = async () => {
-    try {
-      const res = await fetch('/api/state');
-      const data = await res.json();
-      setSimState(data);
-      if (data.rlTrainingHistory) setRlTrainingHistory(data.rlTrainingHistory);
-      if (data.geneticHistory) setGeneticHistory(data.geneticHistory);
-      if (data.dbStats) setDbStats(data.dbStats);
-    } catch (err) {
-      console.error('Failed to load initial state', err);
+  const activateLocalEngine = () => {
+    if (!localEngineRef.current) {
+      localEngineRef.current = new LocalBrowserSimulationRuntime();
     }
+    useLocalEngineRef.current = true;
+    const initial = localEngineRef.current.getInitialPayload();
+    setSimState(initial);
+    setRlTrainingHistory(initial.rlTrainingHistory);
+    setGeneticHistory(initial.geneticHistory);
+    setDbStats(initial.dbStats);
+    return localEngineRef.current.subscribe((snap) => {
+      setSimState(snap);
+    });
   };
 
   useEffect(() => {
-    fetchInitialState();
+    let cancelled = false;
+    let unsubscribeLocal: (() => void) | null = null;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    ws.onmessage = (event) => {
+    const init = async () => {
       try {
-        const msg = JSON.parse(event.data);
-        if (msg.data && msg.data.companies) {
-          setSimState(msg.data);
+        const res = await fetch('/api/state');
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error('Static host detected (no backend API)');
         }
+        const data = await res.json();
+        if (cancelled) return;
+        if (!data || !data.companies) {
+          throw new Error('Invalid state payload');
+        }
+        setSimState(data);
+        if (data.rlTrainingHistory) setRlTrainingHistory(data.rlTrainingHistory);
+        if (data.geneticHistory) setGeneticHistory(data.geneticHistory);
+        if (data.dbStats) setDbStats(data.dbStats);
+
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const wsUrl = `${protocol}//${window.location.host}/ws`;
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
+
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.data && msg.data.companies) {
+              setSimState(msg.data);
+            }
+          } catch {
+            // Ignore malformed message
+          }
+        };
       } catch {
-        // Ignore malformed message
+        if (cancelled) return;
+        unsubscribeLocal = activateLocalEngine();
       }
     };
 
+    init();
+
     return () => {
-      ws.close();
+      cancelled = true;
+      wsRef.current?.close();
+      unsubscribeLocal?.();
+      localEngineRef.current?.dispose();
     };
   }, []);
 
@@ -163,6 +196,12 @@ export default function App() {
     action: 'START' | 'PAUSE' | 'RESUME' | 'STEP' | 'RESET',
     tickIntervalMs?: number
   ) => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      const updated = localEngineRef.current.controlSimulation(action, tickIntervalMs);
+      setSimState(updated);
+      setDbStats(localEngineRef.current.getDatabaseStats());
+      return;
+    }
     const res = await fetch('/api/simulation/control', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -177,6 +216,10 @@ export default function App() {
   };
 
   const handleToggleAgent = async (agentId: string, enabled: boolean) => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      setSimState(localEngineRef.current.toggleAgent(agentId, enabled));
+      return;
+    }
     const res = await fetch(`/api/agents/${agentId}/toggle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -190,6 +233,10 @@ export default function App() {
     agentId: string,
     configUpdates: Partial<AgentState['config']>
   ) => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      setSimState(localEngineRef.current.toggleAgent(agentId, undefined, configUpdates));
+      return;
+    }
     const res = await fetch(`/api/agents/${agentId}/toggle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -207,6 +254,12 @@ export default function App() {
     quantity: number;
     limitPrice?: number;
   }) => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      const data = localEngineRef.current.submitOrder(payload);
+      setSimState(data.state);
+      setDbStats(localEngineRef.current.getDatabaseStats());
+      return { order: data.order, trades: data.trades };
+    }
     const res = await fetch('/api/orders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -221,6 +274,10 @@ export default function App() {
   };
 
   const handleCancelOrder = async (orderId: string) => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      setSimState(localEngineRef.current.cancelOrder(orderId));
+      return;
+    }
     const res = await fetch(`/api/orders/${orderId}`, {
       method: 'DELETE',
     });
@@ -244,6 +301,19 @@ export default function App() {
       drawdownPenaltyWeight: number;
     };
   }) => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      const data = localEngineRef.current.trainRL(payload);
+      setRlTrainingHistory(data.allTrainingHistory);
+      if (simState) {
+        setSimState({
+          ...simState,
+          qTableTopStates: data.qTableTopStates,
+          dqnReplayBufferSize: data.dqnReplayBufferSize,
+        });
+      }
+      setDbStats(localEngineRef.current.getDatabaseStats());
+      return;
+    }
     const res = await fetch('/api/rl/train', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -269,6 +339,12 @@ export default function App() {
     mutationRate: number;
     elitismCount: number;
   }) => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      const history = localEngineRef.current.evolveGenetic(payload);
+      setGeneticHistory(history);
+      setDbStats(localEngineRef.current.getDatabaseStats());
+      return;
+    }
     const res = await fetch('/api/genetic/evolve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -283,6 +359,11 @@ export default function App() {
   const handleRunBacktest = async (
     req: BacktestRequest
   ): Promise<BacktestComparisonResponse> => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      const out = localEngineRef.current.runBacktest(req);
+      setDbStats(localEngineRef.current.getDatabaseStats());
+      return out;
+    }
     const res = await fetch('/api/backtest', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -294,6 +375,12 @@ export default function App() {
   const handleUpdateSimConfig = async (
     updates: Partial<SimulationConfig> & { resetNow?: boolean }
   ) => {
+    if (useLocalEngineRef.current && localEngineRef.current) {
+      const updated = localEngineRef.current.updateConfig(updates);
+      setSimState(updated);
+      setDbStats(localEngineRef.current.getDatabaseStats());
+      return;
+    }
     const res = await fetch('/api/simulation/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

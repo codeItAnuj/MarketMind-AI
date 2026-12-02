@@ -1,6 +1,10 @@
 import { Database } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import {
+  analyzeLocalGameTheoryMatrix,
+  getLocalGameTheoryPresets,
+} from '../engine/localClientEngine';
+import {
   AgentState,
   BacktestComparisonResponse,
   BacktestRequest,
@@ -58,14 +62,24 @@ export const BacktestView: React.FC<{
     }).then(setResult);
 
     fetch('/api/game-theory/presets')
-      .then((r) => r.json())
+      .then((r) => {
+        const ct = r.headers.get('content-type') || '';
+        if (!r.ok || !ct.includes('application/json')) {
+          throw new Error('Static host');
+        }
+        return r.json();
+      })
       .then((data) => {
         if (data.presets) {
           setGamePresets(data.presets);
           setCustomAnalysis(data.presets[0]?.analysis || null);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        const localPresets = getLocalGameTheoryPresets();
+        setGamePresets(localPresets);
+        setCustomAnalysis(localPresets[0]?.analysis || null);
+      });
   }, []);
 
   const handleBacktestSubmit = async (e: React.FormEvent) => {
@@ -90,20 +104,29 @@ export const BacktestView: React.FC<{
 
   const handleAnalyzeCustomMatrix = async () => {
     const activePreset = gamePresets[selectedGameIdx]?.analysis;
-    const res = await fetch('/api/game-theory/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        gameName: activePreset?.gameName || 'Custom Multi-Agent Strategic Interaction',
-        rowPlayerName: activePreset?.rowPlayerName || 'Agent Alpha',
-        colPlayerName: activePreset?.colPlayerName || 'Agent Beta',
-        rowActions: activePreset?.rowActions || ['Cooperate', 'Defect'],
-        colActions: activePreset?.colActions || ['Cooperate', 'Defect'],
-        payoffs: customPayoffs,
-      }),
-    });
-    const data = await res.json();
-    setCustomAnalysis(data);
+    const payload = {
+      gameName: activePreset?.gameName || 'Custom Multi-Agent Strategic Interaction',
+      rowPlayerName: activePreset?.rowPlayerName || 'Agent Alpha',
+      colPlayerName: activePreset?.colPlayerName || 'Agent Beta',
+      rowActions: activePreset?.rowActions || ['Cooperate', 'Defect'],
+      colActions: activePreset?.colActions || ['Cooperate', 'Defect'],
+      payoffs: customPayoffs,
+    };
+    try {
+      const res = await fetch('/api/game-theory/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) {
+        throw new Error('Static host');
+      }
+      const data = await res.json();
+      setCustomAnalysis(data);
+    } catch {
+      setCustomAnalysis(analyzeLocalGameTheoryMatrix(payload));
+    }
   };
 
   const allStrategies = result
